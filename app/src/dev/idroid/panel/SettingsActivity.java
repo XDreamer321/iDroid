@@ -743,6 +743,7 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.clip_title) summaryRes = R.string.clip_detail;
         else if (titleRes == R.string.net_check) summaryRes = R.string.net_check_detail;
         else if (titleRes == R.string.settings_camera) summaryRes = R.string.settings_camera_detail;
+        else if (titleRes == R.string.camera_rear_lens) summaryRes = R.string.camera_rear_lens_detail;
         else if (titleRes == R.string.camera_wide) summaryRes = R.string.camera_wide_detail;
         else if (titleRes == R.string.settings_beta) summaryRes = R.string.settings_beta_detail;
         else if (titleRes == R.string.settings_performance) summaryRes = R.string.settings_performance_detail;
@@ -1086,10 +1087,11 @@ public final class SettingsActivity extends Activity {
                         "camera gpu permission 相机 摄像头 权限", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
                 android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-                if (prefs.getBoolean(CameraLink.HAS_WIDE, false)) {
-                    indexSetting(R.string.camera_wide,
-                            "wide angle lens ultrawide 广角 超广角 镜头", Page.HARDWARE,
-                            R.drawable.ic_ui_home_hardware, blue);
+                if (prefs.getBoolean(CameraLink.HAS_REAR_MODULES, false)
+                        || prefs.getBoolean(CameraLink.HAS_WIDE, false)) {
+                    indexSetting(R.string.camera_rear_lens,
+                            "camera lens wide angle ultrawide telephoto zoom focal 广角 超广角 长焦 镜头 变焦 ширик телевик зум модуль",
+                            Page.HARDWARE, R.drawable.ic_ui_home_hardware, blue);
                 }
                 indexSetting(R.string.mic_input,
                         "microphone audio input 麦克风 录音 语音", Page.HARDWARE,
@@ -1617,10 +1619,13 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(g, getString(R.string.settings_camera), getString(R.string.settings_camera_detail),
                     prefs.getBoolean(CameraLink.ENABLED, true),
                     (button, checked) -> prefs.edit().putBoolean(CameraLink.ENABLED, checked).apply());
-            if (prefs.getBoolean(CameraLink.HAS_WIDE, false))
-                ui.switchRow(g, getString(R.string.camera_wide), getString(R.string.camera_wide_detail),
-                        prefs.getBoolean(CameraLink.PREFER_WIDE, false),
-                        (button, checked) -> prefs.edit().putBoolean(CameraLink.PREFER_WIDE, checked).apply());
+            java.util.List<CameraModules.RearModule> rearModules = CameraLink.rearModules(this);
+            if (rearModules.size() > 1) {
+                String pref = CameraLink.readRearPreference(this);
+                int checked = CameraModules.selectedIndex(rearModules, pref);
+                row(g, getString(R.string.camera_rear_lens), rearModuleLabel(rearModules.get(checked)),
+                        v -> chooseRearCameraLens(rearModules, checked, prefs));
+            }
             boolean optedIn = MicLink.optedIn(this);
             micEnabled = MicLink.enabled(this);
             ui.switchRow(g, getString(R.string.mic_input),
@@ -1697,6 +1702,44 @@ public final class SettingsActivity extends Activity {
             AppLanguage.saveGuest(this, AppLanguage.TAGS[which]);
             render();
         });
+    }
+
+    private void chooseRearCameraLens(
+            java.util.List<CameraModules.RearModule> modules,
+            int checked,
+            android.content.SharedPreferences prefs) {
+        String[] labels = new String[modules.size()];
+        for (int i = 0; i < modules.size(); i++) labels[i] = rearModuleLabel(modules.get(i));
+        ui.choose(getString(R.string.camera_rear_lens), labels, checked, which -> {
+            if (which == checked) return;
+            String chosenKey = modules.get(which).key;
+            prefs.edit()
+                    .putString(CameraLink.REAR_MODULE, chosenKey)
+                    .putBoolean(CameraLink.PREFER_WIDE, CameraModules.isUltraWideSelection(modules, chosenKey))
+                    .apply();
+            render();
+        });
+    }
+
+    private String rearModuleLabel(CameraModules.RearModule m) {
+        if (m.kind == CameraModules.ModuleKind.AUTO) return getString(R.string.camera_lens_default);
+        String kindLabel;
+        if (m.kind == CameraModules.ModuleKind.ULTRA_WIDE) kindLabel = getString(R.string.camera_lens_ultrawide);
+        else if (m.kind == CameraModules.ModuleKind.TELEPHOTO) kindLabel = getString(R.string.camera_lens_telephoto);
+        else kindLabel = getString(R.string.camera_lens_other);
+        if (m.viaZoomRatio) {
+            String zoom = CameraModules.formatFloat(m.zoomRatio != null ? m.zoomRatio : m.approxZoom);
+            if (m.focalLengthMm > 0f) {
+                return getString(R.string.camera_lens_zoom_focal_label, kindLabel, zoom,
+                        CameraModules.formatFloat(m.focalLengthMm));
+            }
+            return getString(R.string.camera_lens_zoom_label, kindLabel, zoom);
+        }
+        if (m.focalLengthMm > 0f) {
+            return getString(R.string.camera_lens_id_focal_label, kindLabel, m.cameraId,
+                    CameraModules.formatFloat(m.focalLengthMm));
+        }
+        return getString(R.string.camera_lens_id_label, kindLabel, m.cameraId);
     }
 
     private String privilegeModeLabel(HostPrivilege.Mode mode) {

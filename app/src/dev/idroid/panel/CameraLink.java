@@ -32,7 +32,10 @@ import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.json.JSONObject;
@@ -43,7 +46,11 @@ final class CameraLink implements Closeable {
     static final String ENABLED = "iphone_camera_enabled";
     static final String HAS_WIDE = "camera_has_ultra_wide";
     static final String PREFER_WIDE = "iphone_prefer_ultra_wide";
+    static final String REAR_MODULE = "iphone_rear_camera_module";
+    static final String HAS_REAR_MODULES = "camera_has_rear_modules";
     static final int REQUEST = 71;
+    private static final String TAG = "iDroidCamera";
+    private static volatile String lastLoggedInventory;
     private final Activity activity;
     private final HandlerThread thread = new HandlerThread("camera-frames");
     private final Handler handler;
@@ -99,6 +106,8 @@ final class CameraLink implements Closeable {
     /** The name the guest's ultrawide lens has in the capabilities and the D27 profile. */
     static final String ULTRA_WIDE = "Back Ultra Wide Camera";
     private int copyRotation;
+    private boolean inventoryLogged; // Camera handler only
+    private String lastLoggedSelection; // Camera handler only
 
     CameraLink(Activity activity) throws IOException {
         this.activity = activity;
@@ -208,6 +217,10 @@ final class CameraLink implements Closeable {
     }
 
     private void open(Client client) {
+        open(client, false);
+    }
+
+    private void open(Client client, boolean forcePrimary) {
         if (closed || paused || current != client || !granted()) return;
         releaseCamera();
         lost = false;
@@ -216,63 +229,152 @@ final class CameraLink implements Closeable {
         activeClient = client;
         CameraManager manager = activity.getSystemService(CameraManager.class);
         if (manager == null) { disconnect(client.socket); return; }
+        if (client.front) {
+            try {
+                for (String id : manager.getCameraIdList()) {
+                    CameraCharacteristics info = manager.getCameraCharacteristics(id);
+                    if (!Integer.valueOf(CameraCharacteristics.LENS_FACING_FRONT)
+                            .equals(info.get(CameraCharacteristics.LENS_FACING))) continue;
+                    Size[] sizes = yuvSizes(info);
+                    if (sizes == null || stillSize(activity, info, sizes) == null) continue;
+                    openCameraDevice(manager, client, id, info, sizes, null, opened, true, true);
+                    return;
+                }
+            } catch (CameraAccessException | SecurityException e) {
+                Log.w(TAG, "Cannot open requested camera", e);
+                if (e instanceof CameraAccessException) {  // in use elsewhere, for now
+                    lose();
+                    return;
+                }
+            }
+            disconnect(client.socket);
+            return;
+        }
+
+        String selectedId = null;
+        boolean selectedPrimary = true;
         try {
-            int facing = client.front ? CameraCharacteristics.LENS_FACING_FRONT : CameraCharacteristics.LENS_FACING_BACK;
-            for (String id : manager.getCameraIdList()) {
-                CameraCharacteristics info = manager.getCameraCharacteristics(id);
-                if (!Integer.valueOf(facing).equals(info.get(CameraCharacteristics.LENS_FACING))) continue;
-                Size[] sizes = yuvSizes(info);
-                if (sizes == null || stillSize(activity, info, sizes) == null) continue;
-                // Some guests offer only 1x and 2x even when the profile has both lenses.
-                // Use the same logical camera for preview and stills. A stale preference
-                // must never prevent the ordinary back stream from opening.
-                boolean preferWide = !client.front && Device.current(activity) == Device.PHONE
-                        && activity.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(PREFER_WIDE, false);
-                Float zoom = client.wide || preferWide ? widestZoom(info) : null;
-                if (client.wide && zoom == null) continue;
-                Integer mount = info.get(CameraCharacteristics.SENSOR_ORIENTATION);
-                int degrees = mount == null ? 0 : (mount + 270) % 360;
-                Integer rotation = scalerRotation(info, degrees);
-                int softwareRotation = rotation != null && rotation != CaptureRequest.SCALER_ROTATE_AND_CROP_NONE
-                        ? 0 : degrees;
-                manager.openCamera(id, new CameraDevice.StateCallback() {
-                    @Override public void onOpened(CameraDevice device) {
-                        if (opened != generation || current != client || closed || paused) {
-                            device.close();
-                            return;
-                        }
-                        camera = device;
-                        cameraRotation = rotation;
-                        zoomRatio = zoom;
-                        copyRotation = softwareRotation;
-                        startPreview(client, sizes, info);
-                    }
-                    @Override public void onDisconnected(CameraDevice device) {
-                        if (opened != generation) { device.close(); return; }
-                        if (camera == device) releaseCamera();
-                        else device.close();
-                        Log.w("iDroidCamera", "Android took the camera away");
-                        lose();  // the guest stays: iOS does not reconnect a cut stream
-                    }
-                    @Override public void onError(CameraDevice device, int error) {
-                        if (opened != generation) { device.close(); return; }
-                        Log.w("iDroidCamera", "Camera error " + error);
-                        if (camera == device) releaseCamera();
-                        else device.close();
-                        if (error == ERROR_CAMERA_DEVICE || error == ERROR_CAMERA_SERVICE) errors++;
-                        lose();
-                    }
-                }, handler);
+            InspectResult inspect = inspectBackCameras(activity, manager);
+            if (!inventoryLogged) {
+                logInventoryIfChanged(inspect.allIds, inspect.backCameras, true);
+                inventoryLogged = true;
+            } else {
+                logInventoryIfChanged(inspect.allIds, inspect.backCameras, false);
+            }
+            String pref = (!forcePrimary && Device.current(activity) == Device.PHONE)
+                    ? readRearPreference(activity)
+                    : CameraModules.KEY_AUTO;
+            CameraModules.Selection selected = CameraModules.selectRear(
+                    inspect.backCameras, !forcePrimary && client.wide, pref);
+            if (selected == null) {
+                disconnect(client.socket);
                 return;
             }
-        } catch (CameraAccessException | SecurityException e) {
-            Log.w("iDroidCamera", "Cannot open requested camera", e);
+            if (client.sentPreview != null && !supportsSizes(
+                    inspect.sizesById.get(selected.cameraId), client.sentPreview, client.sentStill)) {
+                if (!selected.isPrimaryDefault) {
+                    Log.w(TAG, "Camera2 id=" + selected.cameraId + " lacks guest sizes; falling back to primary");
+                    CameraModules.Selection fallback = CameraModules.selectRear(
+                            inspect.backCameras, false, CameraModules.KEY_AUTO);
+                    if (fallback != null) selected = fallback;
+                }
+            }
+            String selKey = (client.wide ? "6" : "5") + ":" + pref + "->"
+                    + selected.cameraId + "@" + selected.zoomRatio + ":" + selected.reason;
+            if (!selKey.equals(lastLoggedSelection)) {
+                lastLoggedSelection = selKey;
+                Log.i(TAG, "Camera2 select: stream=" + (client.wide ? "back-wide(6)" : "back(5)")
+                        + " pref=" + pref + " -> id=" + selected.cameraId
+                        + " zoomRatio=" + (selected.zoomRatio == null
+                                ? "default" : CameraModules.formatFloat(selected.zoomRatio))
+                        + " reason=" + selected.reason + (selected.fallback ? " (fallback)" : ""));
+            }
+            selectedId = selected.cameraId;
+            selectedPrimary = selected.isPrimaryDefault;
+            CameraCharacteristics info = inspect.characteristicsById.get(selectedId);
+            Size[] sizes = inspect.sizesById.get(selectedId);
+            if (info == null || sizes == null) {
+                disconnect(client.socket);
+                return;
+            }
+            openCameraDevice(manager, client, selectedId, info, sizes, selected.zoomRatio,
+                    opened, forcePrimary, selectedPrimary);
+            return;
+        } catch (CameraAccessException | SecurityException | IllegalArgumentException e) {
+            Log.w(TAG, "Cannot open requested camera", e);
+            if (!forcePrimary && !selectedPrimary && !client.wide && selectedId != null) {
+                Log.w(TAG, "Falling back to primary rear camera after exception on id " + selectedId);
+                open(client, true);
+                return;
+            }
             if (e instanceof CameraAccessException) {  // in use elsewhere, for now
                 lose();
                 return;
             }
         }
         disconnect(client.socket);
+    }
+
+    private void openCameraDevice(
+            CameraManager manager,
+            Client client,
+            String id,
+            CameraCharacteristics info,
+            Size[] sizes,
+            Float zoom,
+            int opened,
+            boolean forcePrimary,
+            boolean isPrimaryDefault) throws CameraAccessException {
+        Integer mount = info.get(CameraCharacteristics.SENSOR_ORIENTATION);
+        int degrees = mount == null ? 0 : (mount + 270) % 360;
+        Integer rotation = scalerRotation(info, degrees);
+        int softwareRotation = rotation != null && rotation != CaptureRequest.SCALER_ROTATE_AND_CROP_NONE
+                ? 0 : degrees;
+        manager.openCamera(id, new CameraDevice.StateCallback() {
+            @Override public void onOpened(CameraDevice device) {
+                if (opened != generation || current != client || closed || paused) {
+                    device.close();
+                    return;
+                }
+                camera = device;
+                cameraRotation = rotation;
+                zoomRatio = zoom;
+                copyRotation = softwareRotation;
+                startPreview(client, sizes, info);
+            }
+            @Override public void onDisconnected(CameraDevice device) {
+                if (opened != generation) { device.close(); return; }
+                if (camera == device) releaseCamera();
+                else device.close();
+                Log.w(TAG, "Android took the camera away");
+                lose();  // the guest stays: iOS does not reconnect a cut stream
+            }
+            @Override public void onError(CameraDevice device, int error) {
+                if (opened != generation) { device.close(); return; }
+                Log.w(TAG, "Camera error " + error + " on id " + id);
+                if (camera == device) releaseCamera();
+                else device.close();
+                if (!client.front && !forcePrimary && !isPrimaryDefault && !client.wide) {
+                    Log.w(TAG, "Falling back to primary rear camera after open error on id " + id);
+                    open(client, true);
+                    return;
+                }
+                if (error == ERROR_CAMERA_DEVICE || error == ERROR_CAMERA_SERVICE) errors++;
+                lose();
+            }
+        }, handler);
+    }
+
+    private static boolean supportsSizes(Size[] sizes, Size sentPreview, Size sentStill) {
+        if (sizes == null) return false;
+        boolean hasPreview = sentPreview == null;
+        boolean hasStill = sentStill == null;
+        for (Size s : sizes) {
+            if (!hasPreview && s.equals(sentPreview)) hasPreview = true;
+            if (!hasStill && s.equals(sentStill)) hasStill = true;
+            if (hasPreview && hasStill) return true;
+        }
+        return false;
     }
 
     private static Size[] yuvSizes(CameraCharacteristics info) {
@@ -378,6 +480,137 @@ final class CameraLink implements Closeable {
         return range.getLower();
     }
 
+    private static final class InspectResult {
+        final List<String> allIds = new ArrayList<>();
+        final List<CameraModules.BackCameraInfo> backCameras = new ArrayList<>();
+        final Map<String, CameraCharacteristics> characteristicsById = new HashMap<>();
+        final Map<String, Size[]> sizesById = new HashMap<>();
+    }
+
+    private static boolean isLogicalMultiCamera(CameraCharacteristics info) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false;
+        int[] caps = info.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+        if (caps == null) return false;
+        for (int cap : caps) {
+            if (cap == CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) return true;
+        }
+        return false;
+    }
+
+    private static InspectResult inspectBackCameras(Context context, CameraManager manager)
+            throws CameraAccessException {
+        InspectResult result = new InspectResult();
+        for (String id : manager.getCameraIdList()) {
+            result.allIds.add(id);
+            CameraCharacteristics info = manager.getCameraCharacteristics(id);
+            Integer facing = info.get(CameraCharacteristics.LENS_FACING);
+            if (!Integer.valueOf(CameraCharacteristics.LENS_FACING_BACK).equals(facing)) continue;
+            Size[] sizes = yuvSizes(info);
+            boolean usable = sizes != null && stillSize(context, info, sizes) != null;
+            result.characteristicsById.put(id, info);
+            if (sizes != null) result.sizesById.put(id, sizes);
+
+            boolean logical = isLogicalMultiCamera(info);
+            List<String> physicalIds = new ArrayList<>();
+            List<CameraModules.PhysicalCameraInfo> physicalInfos = new ArrayList<>();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                Set<String> pids = info.getPhysicalCameraIds();
+                if (pids != null) {
+                    physicalIds.addAll(pids);
+                    java.util.Collections.sort(physicalIds);
+                    for (String pid : physicalIds) {
+                        try {
+                            CameraCharacteristics pInfo = manager.getCameraCharacteristics(pid);
+                            float[] pFocal = pInfo.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+                            SizeF pSize = pInfo.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+                            physicalInfos.add(new CameraModules.PhysicalCameraInfo(
+                                    pid,
+                                    pFocal,
+                                    pSize != null ? pSize.getWidth() : 0f,
+                                    pSize != null ? pSize.getHeight() : 0f));
+                        } catch (CameraAccessException | IllegalArgumentException | SecurityException ignored) {
+                        }
+                    }
+                }
+            }
+
+            float[] focal = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+            SizeF physicalSize = info.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+            boolean hasZoomRange = false;
+            float minZoom = 0f, maxZoom = 0f;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                android.util.Range<Float> range = info.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                if (range != null && range.getLower() != null && range.getUpper() != null) {
+                    hasZoomRange = true;
+                    minZoom = range.getLower();
+                    maxZoom = range.getUpper();
+                }
+            }
+            Float maxDigital = info.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+            result.backCameras.add(new CameraModules.BackCameraInfo(
+                    id,
+                    usable,
+                    logical,
+                    physicalIds,
+                    physicalInfos,
+                    focal,
+                    physicalSize != null ? physicalSize.getWidth() : 0f,
+                    physicalSize != null ? physicalSize.getHeight() : 0f,
+                    hasZoomRange,
+                    minZoom,
+                    maxZoom,
+                    maxDigital != null ? maxDigital : 0f));
+        }
+        return result;
+    }
+
+    private static void logInventoryIfChanged(
+            List<String> allIds, List<CameraModules.BackCameraInfo> backCameras, boolean force) {
+        List<String> lines = CameraModules.formatInventoryLogs(allIds, backCameras);
+        StringBuilder snapshot = new StringBuilder();
+        for (String line : lines) snapshot.append(line).append('\n');
+        String key = snapshot.toString();
+        if (!force && key.equals(lastLoggedInventory)) return;
+        lastLoggedInventory = key;
+        for (String line : lines) Log.i(TAG, line);
+    }
+
+    static List<CameraModules.RearModule> rearModules(Context context) {
+        CameraManager manager = context.getSystemService(CameraManager.class);
+        if (manager == null) return java.util.Collections.emptyList();
+        try {
+            InspectResult inspect = inspectBackCameras(context, manager);
+            return CameraModules.discoverRearModules(inspect.backCameras);
+        } catch (CameraAccessException | SecurityException | RuntimeException e) {
+            return java.util.Collections.emptyList();
+        }
+    }
+
+    static boolean hasMultipleRearModules(Context context) {
+        return rearModules(context).size() > 1;
+    }
+
+    static String readRearPreference(Context context) {
+        android.content.SharedPreferences prefs = context.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        return CameraModules.effectivePreference(
+                prefs.getString(REAR_MODULE, null),
+                prefs.getBoolean(PREFER_WIDE, false));
+    }
+
+    private static void populateLensProperties(JSONObject target, CameraCharacteristics info, boolean includeFocal)
+            throws JSONException {
+        float[] focal = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+        float[] apertures = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES);
+        SizeF physical = info.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+        Size pixels = info.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
+        if (physical != null && pixels != null && pixels.getWidth() > 0)
+            target.put("PixelSize", 1000.0 * physical.getWidth() / pixels.getWidth());
+        if (includeFocal && focal != null && focal.length > 0) target.put("FocalLength", focal[0]);
+        if (apertures != null && apertures.length > 0) target.put("LensFNumber", apertures[0]);
+        Float focus = info.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+        if (focus != null) target.put("hasAutoFocus", focus > 0);
+    }
+
     static JSONObject capabilities(Context context) throws CameraAccessException, JSONException {
         return capabilities(context, false);
     }
@@ -385,13 +618,16 @@ final class CameraLink implements Closeable {
     /**
      * The lenses the guest's D27 profile is prepared for: the first front and back cameras, and,
      * unless {@code noUltraWide}, the back camera again at its widest zoom ratio as "Back Ultra
-     * Wide Camera" where that ratio is below 1x ({@link #widestZoom}).
+     * Wide Camera" where that ratio is below 1x ({@link #widestZoom}), or a standalone ultra
+     * wide rear camera when available.
      */
     static JSONObject capabilities(Context context, boolean noUltraWide) throws CameraAccessException, JSONException {
         CameraManager manager = context.getSystemService(CameraManager.class);
         JSONObject lenses = new JSONObject();
         if (manager == null) return lenses;
-        for (String id : manager.getCameraIdList()) {
+        InspectResult inspect = inspectBackCameras(context, manager);
+        logInventoryIfChanged(inspect.allIds, inspect.backCameras, false);
+        for (String id : inspect.allIds) {
             CameraCharacteristics info = manager.getCameraCharacteristics(id);
             Integer facing = info.get(CameraCharacteristics.LENS_FACING);
             if (facing == null || (facing != CameraCharacteristics.LENS_FACING_FRONT &&
@@ -404,16 +640,7 @@ final class CameraLink implements Closeable {
             if (still == null) continue;
             JSONObject lens = new JSONObject();
             lens.put("width", still.getWidth()).put("height", still.getHeight());
-            float[] focal = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
-            float[] apertures = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES);
-            SizeF physical = info.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
-            Size pixels = info.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
-            if (physical != null && pixels != null && pixels.getWidth() > 0)
-                lens.put("PixelSize", 1000.0 * physical.getWidth() / pixels.getWidth());
-            if (focal != null && focal.length > 0) lens.put("FocalLength", focal[0]);
-            if (apertures != null && apertures.length > 0) lens.put("LensFNumber", apertures[0]);
-            Float focus = info.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
-            if (focus != null) lens.put("hasAutoFocus", focus > 0);
+            populateLensProperties(lens, info, true);
             lenses.put(name, lens);
             Float zoom = facing == CameraCharacteristics.LENS_FACING_BACK && !noUltraWide ? widestZoom(info) : null;
             if (zoom != null && !lenses.has(ULTRA_WIDE)) {
@@ -423,19 +650,25 @@ final class CameraLink implements Closeable {
                 // rather than taken from the wide lens.
                 JSONObject wide = new JSONObject();
                 wide.put("width", still.getWidth()).put("height", still.getHeight());
+                float[] focal = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
                 if (focal != null && focal.length > 0) wide.put("FocalLength", focal[0] * zoom);
                 CameraCharacteristics ultra = widestPhysical(manager, info);
-                if (ultra != null) {
-                    float[] uApertures = ultra.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES);
-                    SizeF uPhysical = ultra.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
-                    Size uPixels = ultra.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
-                    Float uFocus = ultra.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
-                    if (uPhysical != null && uPixels != null && uPixels.getWidth() > 0)
-                        wide.put("PixelSize", 1000.0 * uPhysical.getWidth() / uPixels.getWidth());
-                    if (uApertures != null && uApertures.length > 0) wide.put("LensFNumber", uApertures[0]);
-                    if (uFocus != null) wide.put("hasAutoFocus", uFocus > 0);
-                }
+                if (ultra != null) populateLensProperties(wide, ultra, false);
                 lenses.put(ULTRA_WIDE, wide);
+            }
+        }
+        if (!noUltraWide && !lenses.has(ULTRA_WIDE)) {
+            CameraModules.BackCameraInfo uwInfo = CameraModules.standaloneUltraWide(inspect.backCameras);
+            if (uwInfo != null) {
+                CameraCharacteristics uwChars = inspect.characteristicsById.get(uwInfo.id);
+                Size[] uwSizes = inspect.sizesById.get(uwInfo.id);
+                Size uwStill = uwChars != null && uwSizes != null ? stillSize(context, uwChars, uwSizes) : null;
+                if (uwStill != null) {
+                    JSONObject wide = new JSONObject();
+                    wide.put("width", uwStill.getWidth()).put("height", uwStill.getHeight());
+                    populateLensProperties(wide, uwChars, true);
+                    lenses.put(ULTRA_WIDE, wide);
+                }
             }
         }
         return lenses;
@@ -530,9 +763,9 @@ final class CameraLink implements Closeable {
                         client.sentPreview = new Size(reader.getWidth(), reader.getHeight());
                         client.sentStill = new Size(still.getWidth(), still.getHeight());
                     }
-                    Log.i("iDroidCamera", "Camera2 " + camera.getId() + " preview " + reader.getWidth() + "x" +
+                    Log.i(TAG, "Camera2 " + camera.getId() + " preview " + reader.getWidth() + "x" +
                           reader.getHeight() + " still " + still.getWidth() + "x" + still.getHeight() + " copy rotation " + copyRotation
-                          + (zoomRatio == null ? "" : " zoom " + zoomRatio));
+                          + " zoom " + (zoomRatio == null ? "default" : CameraModules.formatFloat(zoomRatio)));
                     configured.setRepeatingRequest(preview, null, handler);
                 } catch (CameraAccessException | IllegalStateException e) { lose(); }
                 catch (IOException e) { disconnect(client.socket); }
