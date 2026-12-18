@@ -236,7 +236,48 @@ final class CameraModules {
         return null;
     }
 
+    private static PhysicalCameraInfo resolveMainPhysical(BackCameraInfo primary) {
+        List<PhysicalCameraInfo> valid = new ArrayList<>();
+        for (PhysicalCameraInfo p : primary.physicalInfos) {
+            if (p.primaryFocalLength() > 0f) valid.add(p);
+        }
+        if (valid.size() < 2) return null;
+        boolean useEquiv = true;
+        for (PhysicalCameraInfo p : valid) {
+            if (p.equiv35mmFocalLength() <= 0f) {
+                useEquiv = false;
+                break;
+            }
+        }
+        float widestVal = Float.MAX_VALUE;
+        for (PhysicalCameraInfo p : valid) {
+            float m = useEquiv ? p.equiv35mmFocalLength() : p.primaryFocalLength();
+            if (m < widestVal) widestVal = m;
+        }
+        float targetMain = primary.hasUltraWideZoom() ? (widestVal / primary.minZoomRatio) : widestVal;
+        PhysicalCameraInfo best = null;
+        float bestDiff = Float.MAX_VALUE;
+        for (PhysicalCameraInfo p : valid) {
+            float m = useEquiv ? p.equiv35mmFocalLength() : p.primaryFocalLength();
+            float diff = Math.abs(m - targetMain);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                best = p;
+            }
+        }
+        return best;
+    }
+
     private static float relativeFocalRatio(BackCameraInfo primary, BackCameraInfo other) {
+        PhysicalCameraInfo mainPhysical = resolveMainPhysical(primary);
+        if (mainPhysical != null) {
+            float mEquiv = mainPhysical.equiv35mmFocalLength();
+            float oEquiv = other.equiv35mmFocalLength();
+            if (mEquiv > 0f && oEquiv > 0f) return oEquiv / mEquiv;
+            float mFocal = mainPhysical.primaryFocalLength();
+            float oFocal = other.primaryFocalLength();
+            if (mFocal > 0f && oFocal > 0f) return oFocal / mFocal;
+        }
         float pEquiv = primary.equiv35mmFocalLength();
         float oEquiv = other.equiv35mmFocalLength();
         if (pEquiv > 0f && oEquiv > 0f) return oEquiv / pEquiv;
@@ -246,7 +287,16 @@ final class CameraModules {
         return 0f;
     }
 
-    private static float physicalRelativeRatio(BackCameraInfo primary, PhysicalCameraInfo p) {
+    private static float physicalRelativeRatio(
+            BackCameraInfo primary, PhysicalCameraInfo p, PhysicalCameraInfo mainPhysical) {
+        if (mainPhysical != null) {
+            float mEquiv = mainPhysical.equiv35mmFocalLength();
+            float oEquiv = p.equiv35mmFocalLength();
+            if (mEquiv > 0f && oEquiv > 0f) return oEquiv / mEquiv;
+            float mFocal = mainPhysical.primaryFocalLength();
+            float oFocal = p.primaryFocalLength();
+            if (mFocal > 0f && oFocal > 0f) return oFocal / mFocal;
+        }
         float pEquiv = primary.equiv35mmFocalLength();
         float oEquiv = p.equiv35mmFocalLength();
         if (pEquiv > 0f && oEquiv > 0f) return oEquiv / pEquiv;
@@ -302,14 +352,15 @@ final class CameraModules {
         List<RearModule> standalones = new ArrayList<>();
 
         if (primary.hasZoomRatioRange) {
+            PhysicalCameraInfo mainPhysical = resolveMainPhysical(primary);
             if (primary.hasUltraWideZoom()) {
                 float uwFocal = 0f;
-                float bestFocal = primary.primaryFocalLength() > 0f ? primary.primaryFocalLength() : Float.MAX_VALUE;
+                float bestRatio = 0.90f;
                 for (PhysicalCameraInfo p : primary.physicalInfos) {
-                    float f = p.primaryFocalLength();
-                    if (f > 0f && f < bestFocal) {
-                        bestFocal = f;
-                        uwFocal = f;
+                    float ratio = physicalRelativeRatio(primary, p, mainPhysical);
+                    if (ratio > 0f && ratio < bestRatio) {
+                        bestRatio = ratio;
+                        uwFocal = p.primaryFocalLength();
                     }
                 }
                 ultraWides.add(new RearModule(
@@ -325,7 +376,7 @@ final class CameraModules {
             List<Float> teleRatios = new ArrayList<>();
             List<Float> teleFocals = new ArrayList<>();
             for (PhysicalCameraInfo p : primary.physicalInfos) {
-                float ratio = physicalRelativeRatio(primary, p);
+                float ratio = physicalRelativeRatio(primary, p, mainPhysical);
                 if (ratio <= 1.25f) continue;
                 float snapped = Math.abs(ratio - Math.round(ratio)) <= 0.08f
                         ? Math.round(ratio)

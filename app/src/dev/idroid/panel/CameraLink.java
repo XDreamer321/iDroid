@@ -67,6 +67,7 @@ final class CameraLink implements Closeable {
         // The guest reads the frame sizes once, at the start of its connection: what it was
         // told, as the streams deliver them (before rotation), for every camera opened after.
         Size sentPreview, sentStill;
+        boolean sentSwap;
         Client(LocalSocket socket, boolean front, boolean wide) {
             this.socket = socket;
             this.front = front;
@@ -270,13 +271,19 @@ final class CameraLink implements Closeable {
                 disconnect(client.socket);
                 return;
             }
-            if (client.sentPreview != null && !supportsSizes(
-                    inspect.sizesById.get(selected.cameraId), client.sentPreview, client.sentStill)) {
-                if (!selected.isPrimaryDefault) {
-                    Log.w(TAG, "Camera2 id=" + selected.cameraId + " lacks guest sizes; falling back to primary");
-                    CameraModules.Selection fallback = CameraModules.selectRear(
-                            inspect.backCameras, false, CameraModules.KEY_AUTO);
-                    if (fallback != null) selected = fallback;
+            if (client.sentPreview != null) {
+                CameraCharacteristics selInfo = inspect.characteristicsById.get(selected.cameraId);
+                int selRot = selInfo != null ? softwareRotationFor(selInfo) : 0;
+                boolean selSwap = selRot == 90 || selRot == 270;
+                if (!supportsSizes(inspect.sizesById.get(selected.cameraId), client.sentPreview, client.sentStill)
+                        || selSwap != client.sentSwap) {
+                    if (!selected.isPrimaryDefault) {
+                        Log.w(TAG, "Camera2 id=" + selected.cameraId
+                                + " incompatible with active guest stream; falling back to primary");
+                        CameraModules.Selection fallback = CameraModules.selectRear(
+                                inspect.backCameras, false, CameraModules.KEY_AUTO);
+                        if (fallback != null) selected = fallback;
+                    }
                 }
             }
             String selKey = (client.wide ? "6" : "5") + ":" + pref + "->"
@@ -354,7 +361,7 @@ final class CameraLink implements Closeable {
                 Log.w(TAG, "Camera error " + error + " on id " + id);
                 if (camera == device) releaseCamera();
                 else device.close();
-                if (!client.front && !forcePrimary && !isPrimaryDefault && !client.wide) {
+                if (!client.front && !forcePrimary && !isPrimaryDefault && !client.wide && client.sentPreview == null) {
                     Log.w(TAG, "Falling back to primary rear camera after open error on id " + id);
                     open(client, true);
                     return;
@@ -363,6 +370,13 @@ final class CameraLink implements Closeable {
                 lose();
             }
         }, handler);
+    }
+
+    private static int softwareRotationFor(CameraCharacteristics info) {
+        Integer mount = info.get(CameraCharacteristics.SENSOR_ORIENTATION);
+        int degrees = mount == null ? 0 : (mount + 270) % 360;
+        Integer rotation = scalerRotation(info, degrees);
+        return rotation != null && rotation != CaptureRequest.SCALER_ROTATE_AND_CROP_NONE ? 0 : degrees;
     }
 
     private static boolean supportsSizes(Size[] sizes, Size sentPreview, Size sentStill) {
@@ -476,8 +490,10 @@ final class CameraLink implements Closeable {
     static Float widestZoom(CameraCharacteristics info) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null;
         android.util.Range<Float> range = info.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
-        if (range == null || range.getLower() == null || range.getLower() >= 0.95f) return null;
-        return range.getLower();
+        if (range == null || range.getLower() == null) return null;
+        float lower = range.getLower();
+        if (!Float.isFinite(lower) || lower <= 0f || lower >= 0.95f) return null;
+        return lower;
     }
 
     private static final class InspectResult {
@@ -541,9 +557,12 @@ final class CameraLink implements Closeable {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 android.util.Range<Float> range = info.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
                 if (range != null && range.getLower() != null && range.getUpper() != null) {
-                    hasZoomRange = true;
-                    minZoom = range.getLower();
-                    maxZoom = range.getUpper();
+                    float lo = range.getLower(), hi = range.getUpper();
+                    if (Float.isFinite(lo) && Float.isFinite(hi) && lo > 0f && hi >= lo) {
+                        hasZoomRange = true;
+                        minZoom = lo;
+                        maxZoom = hi;
+                    }
                 }
             }
             Float maxDigital = info.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
@@ -762,6 +781,7 @@ final class CameraLink implements Closeable {
                         client.socket.getOutputStream().write(dimensions.array());
                         client.sentPreview = new Size(reader.getWidth(), reader.getHeight());
                         client.sentStill = new Size(still.getWidth(), still.getHeight());
+                        client.sentSwap = swap;
                     }
                     Log.i(TAG, "Camera2 " + camera.getId() + " preview " + reader.getWidth() + "x" +
                           reader.getHeight() + " still " + still.getWidth() + "x" + still.getHeight() + " copy rotation " + copyRotation

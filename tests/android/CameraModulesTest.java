@@ -301,6 +301,55 @@ public final class CameraModulesTest {
         assertTrue(!CameraModules.isUltraWideSelection(modules, CameraModules.KEY_AUTO), "auto is not UW");
     }
 
+    private static void testLogicalAscendingFocalLengths() {
+        CameraModules.PhysicalCameraInfo uw = new CameraModules.PhysicalCameraInfo(
+                "2", new float[] {1.86f}, 4.8f, 3.6f);
+        CameraModules.PhysicalCameraInfo main = new CameraModules.PhysicalCameraInfo(
+                "5", new float[] {5.43f}, 8.0f, 6.0f);
+        CameraModules.PhysicalCameraInfo tele = new CameraModules.PhysicalCameraInfo(
+                "6", new float[] {18.2f}, 8.0f, 6.0f);
+        CameraModules.BackCameraInfo logical = new CameraModules.BackCameraInfo(
+                "0",
+                true,
+                true,
+                Arrays.asList("2", "5", "6"),
+                Arrays.asList(uw, main, tele),
+                new float[] {1.86f, 5.43f, 18.2f},
+                8.0f,
+                6.0f,
+                true,
+                0.6f,
+                30.0f,
+                10.0f);
+        List<CameraModules.RearModule> modules = CameraModules.discoverRearModules(Collections.singletonList(logical));
+        assertEquals(3, modules.size(), "ascending logical focals should yield auto, UW, and 1 tele");
+        assertEquals(CameraModules.KEY_AUTO, modules.get(0).key, "auto");
+        assertEquals(CameraModules.ModuleKind.ULTRA_WIDE, modules.get(1).kind, "UW");
+        assertEquals("zoom:0.6", modules.get(1).key, "UW key");
+        assertNear(1.86f, modules.get(1).focalLengthMm, "UW focal");
+        assertEquals(CameraModules.ModuleKind.TELEPHOTO, modules.get(2).kind, "tele");
+        assertEquals("zoom:3.4", modules.get(2).key, "tele zoom ratio");
+        assertNear(18.2f, modules.get(2).focalLengthMm, "tele focal (not 1x 5.43mm)");
+
+        CameraModules.BackCameraInfo standaloneUw = new CameraModules.BackCameraInfo(
+                "3",
+                true,
+                false,
+                Collections.<String>emptyList(),
+                Collections.<CameraModules.PhysicalCameraInfo>emptyList(),
+                new float[] {1.9f},
+                4.8f,
+                3.6f,
+                false,
+                0f,
+                0f,
+                4.0f);
+        CameraModules.BackCameraInfo detectedUw = CameraModules.standaloneUltraWide(
+                Arrays.asList(logical, standaloneUw));
+        assertTrue(detectedUw != null, "standaloneUltraWide finds UW against 1x main even with ascending focals");
+        assertEquals("3", detectedUw.id, "standaloneUltraWide id");
+    }
+
     public static void main(String[] args) {
         testInventoryFormatting();
         testLogicalWithExposedPhysicalIds();
@@ -308,6 +357,7 @@ public final class CameraModulesTest {
         testStandaloneBackCameras();
         testLegacyMigrationAndSingleCameraFallbacks();
         testClampingAndSelectionHelpers();
+        testLogicalAscendingFocalLengths();
         System.out.println("CameraModules OK");
     }
 }
