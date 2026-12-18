@@ -581,7 +581,7 @@ final class CameraLink implements Closeable {
         try {
             InspectResult inspect = inspectBackCameras(context, manager);
             return CameraModules.discoverRearModules(inspect.backCameras);
-        } catch (CameraAccessException | SecurityException | RuntimeException e) {
+        } catch (CameraAccessException | RuntimeException e) {
             return java.util.Collections.emptyList();
         }
     }
