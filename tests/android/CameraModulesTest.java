@@ -350,6 +350,62 @@ public final class CameraModulesTest {
         assertEquals("3", detectedUw.id, "standaloneUltraWide id");
     }
 
+    private static void testSamsungS26UltraTopology() {
+        CameraModules.PhysicalCameraInfo p2 = new CameraModules.PhysicalCameraInfo(
+                "2", new float[] {2.2f}, 5.71f, 4.28f);
+        CameraModules.PhysicalCameraInfo p5 = new CameraModules.PhysicalCameraInfo(
+                "5", new float[] {6.5f}, 9.79f, 7.34f);
+        CameraModules.PhysicalCameraInfo p6 = new CameraModules.PhysicalCameraInfo(
+                "6", new float[] {7.0f}, 3.65f, 2.74f);
+        CameraModules.PhysicalCameraInfo p7 = new CameraModules.PhysicalCameraInfo(
+                "7", new float[] {18.6f}, 5.71f, 4.28f);
+        CameraModules.BackCameraInfo logical = new CameraModules.BackCameraInfo(
+                "0",
+                true,
+                true,
+                Arrays.asList("2", "5", "6", "7"),
+                Arrays.asList(p2, p5, p6, p7),
+                new float[] {6.5f},
+                9.79f,
+                7.34f,
+                true,
+                0.6f,
+                10.0f,
+                8.0f);
+        CameraModules.BackCameraInfo standalone2 = new CameraModules.BackCameraInfo(
+                "2",
+                true,
+                false,
+                Collections.<String>emptyList(),
+                Collections.<CameraModules.PhysicalCameraInfo>emptyList(),
+                new float[] {2.2f},
+                5.71f,
+                4.28f,
+                true,
+                1.0f,
+                8.0f,
+                8.0f);
+        List<CameraModules.BackCameraInfo> list = Arrays.asList(logical, standalone2);
+        List<CameraModules.RearModule> modules = CameraModules.discoverRearModules(list);
+        assertEquals(4, modules.size(), "SM-S948B yields auto, 0.6x, 3x, 5x without duplicate id:2");
+        assertEquals("auto", modules.get(0).key, "auto");
+        assertEquals("zoom:0.6", modules.get(1).key, "0.6x UW");
+        assertEquals("zoom:3", modules.get(2).key, "2.89x snaps to 3x");
+        assertNear(7.0f, modules.get(2).focalLengthMm, "3x focal");
+        assertEquals("zoom:5", modules.get(3).key, "4.90x snaps to 5x");
+        assertNear(18.6f, modules.get(3).focalLengthMm, "5x focal");
+
+        CameraModules.Selection s3 = CameraModules.selectRear(list, false, "zoom:3");
+        assertEquals("0", s3.cameraId, "zoom:3 id");
+        assertNear(3.0f, s3.zoomRatio, "zoom:3 ratio");
+        CameraModules.Selection s5 = CameraModules.selectRear(list, false, "zoom:5");
+        assertEquals("0", s5.cameraId, "zoom:5 id");
+        assertNear(5.0f, s5.zoomRatio, "zoom:5 ratio");
+        CameraModules.Selection explicitId2 = CameraModules.selectRear(list, false, "id:2");
+        assertEquals("2", explicitId2.cameraId, "explicit id:2 still works");
+        assertEquals(null, explicitId2.zoomRatio, "explicit id:2 null zoom");
+    }
+
     public static void main(String[] args) {
         testInventoryFormatting();
         testLogicalWithExposedPhysicalIds();
@@ -358,6 +414,7 @@ public final class CameraModulesTest {
         testLegacyMigrationAndSingleCameraFallbacks();
         testClampingAndSelectionHelpers();
         testLogicalAscendingFocalLengths();
+        testSamsungS26UltraTopology();
         System.out.println("CameraModules OK");
     }
 }

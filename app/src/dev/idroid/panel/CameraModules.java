@@ -351,6 +351,8 @@ final class CameraModules {
         List<RearModule> telephotos = new ArrayList<>();
         List<RearModule> standalones = new ArrayList<>();
 
+        boolean hasZoomUw = false;
+        boolean hasZoomTele = false;
         if (primary.hasZoomRatioRange) {
             PhysicalCameraInfo mainPhysical = resolveMainPhysical(primary);
             if (primary.hasUltraWideZoom()) {
@@ -371,6 +373,7 @@ final class CameraModules {
                         uwFocal,
                         primary.minZoomRatio,
                         true));
+                hasZoomUw = true;
             }
 
             List<Float> teleRatios = new ArrayList<>();
@@ -378,7 +381,7 @@ final class CameraModules {
             for (PhysicalCameraInfo p : primary.physicalInfos) {
                 float ratio = physicalRelativeRatio(primary, p, mainPhysical);
                 if (ratio <= 1.25f) continue;
-                float snapped = Math.abs(ratio - Math.round(ratio)) <= 0.08f
+                float snapped = Math.abs(ratio - Math.round(ratio)) <= 0.15f
                         ? Math.round(ratio)
                         : Math.round(ratio * 10f) / 10f;
                 float clamped = clampZoom(primary, snapped);
@@ -409,6 +412,7 @@ final class CameraModules {
                         z,
                         true));
             }
+            hasZoomTele = !teleRatios.isEmpty();
         }
 
         for (BackCameraInfo cam : backCameras) {
@@ -418,6 +422,11 @@ final class CameraModules {
             if (ratio > 0f && ratio < 0.85f) kind = ModuleKind.ULTRA_WIDE;
             else if (ratio > 1.25f) kind = ModuleKind.TELEPHOTO;
             else kind = ModuleKind.STANDALONE;
+            if (primary.physicalIds.contains(cam.id)
+                    && ((kind == ModuleKind.ULTRA_WIDE && hasZoomUw)
+                            || (kind == ModuleKind.TELEPHOTO && hasZoomTele))) {
+                continue;
+            }
             RearModule mod = new RearModule(
                     PREFIX_ID + cam.id,
                     kind,
