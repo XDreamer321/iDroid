@@ -224,6 +224,16 @@
     <string name="camera_permission_off">Разрешите доступ к камере в настройках приложения iDroid в Android.</string>
     <string name="camera_wide">Предпочитать сверхширокоугольную</string>
     <string name="camera_wide_detail">Использовать самый широкий угол при следующем открытии основной камеры iPhone. Подписи масштаба в iOS останутся прежними.</string>
+    <string name="camera_rear_lens">Модуль задней камеры</string>
+    <string name="camera_rear_lens_detail">Выберите модуль задней камеры или коэффициент зума, используемый при открытии задней камеры iPhone. Подписи масштаба в iOS останутся прежними.</string>
+    <string name="camera_lens_default">Основная (1× по умолчанию)</string>
+    <string name="camera_lens_ultrawide">Сверхширокоугольная</string>
+    <string name="camera_lens_telephoto">Телеобъектив</string>
+    <string name="camera_lens_other">Модуль</string>
+    <string name="camera_lens_zoom_label">%1$s (%2$s×)</string>
+    <string name="camera_lens_zoom_focal_label">%1$s (%2$s×, %3$s мм)</string>
+    <string name="camera_lens_id_label">%1$s (ID %2$s)</string>
+    <string name="camera_lens_id_focal_label">%1$s (ID %2$s, %3$s мм)</string>
     <string name="settings_pip">Картинка в картинке</string>
     <string name="settings_pip_on">Показывать %1$s в небольшом окне при переходе на главный экран Android</string>
     <string name="stop_on_remove">Выключать iOS при смахивании</string>

@@ -241,6 +241,16 @@
     <string name="camera_permission_off">Allow camera access in iDroid’s Android app settings.</string>
     <string name="camera_wide">Prefer ultra wide</string>
     <string name="camera_wide_detail">Use the widest view when the iPhone rear camera next opens. The zoom labels in iOS stay the same.</string>
+    <string name="camera_rear_lens">Rear camera lens</string>
+    <string name="camera_rear_lens_detail">Choose which rear camera module or zoom ratio to use when the iPhone rear camera opens. The zoom labels in iOS stay the same.</string>
+    <string name="camera_lens_default">Main (1× default)</string>
+    <string name="camera_lens_ultrawide">Ultra wide</string>
+    <string name="camera_lens_telephoto">Telephoto</string>
+    <string name="camera_lens_other">Rear module</string>
+    <string name="camera_lens_zoom_label">%1$s (%2$s×)</string>
+    <string name="camera_lens_zoom_focal_label">%1$s (%2$s×, %3$s mm)</string>
+    <string name="camera_lens_id_label">%1$s (ID %2$s)</string>
+    <string name="camera_lens_id_focal_label">%1$s (ID %2$s, %3$s mm)</string>
     <string name="settings_pip">Picture-in-picture</string>
     <string name="settings_pip_on">Show the %1$s in a small window when you go Home on Android</string>
     <string name="stop_on_remove">Shut down iOS on swipe</string>
