@@ -557,13 +557,32 @@ final class CameraModules {
     }
 
     static RearModule logicalTelephotoModule(List<BackCameraInfo> backCameras) {
+        return logicalTelephotoModule(backCameras, KEY_AUTO);
+    }
+
+    static RearModule logicalTelephotoModule(List<BackCameraInfo> backCameras, String preference) {
         BackCameraInfo primary = primaryBack(backCameras);
         if (primary == null || !primary.hasZoomRatioRange || primary.maxZoomRatio < 2.0f) return null;
         boolean multiCam = primary.logicalMultiCamera || primary.hasUltraWideZoom() || !primary.physicalInfos.isEmpty();
         if (!multiCam) return null;
+        List<RearModule> teleModules = new ArrayList<>();
         for (RearModule m : discoverRearModules(backCameras)) {
-            if (m.kind == ModuleKind.TELEPHOTO && m.viaZoomRatio && m.zoomRatio != null) return m;
+            if (m.kind == ModuleKind.TELEPHOTO && m.viaZoomRatio && m.zoomRatio != null) {
+                teleModules.add(m);
+            }
         }
-        return null;
+        if (teleModules.isEmpty()) return null;
+        if (preference != null && !preference.isEmpty()) {
+            for (RearModule m : teleModules) {
+                if (m.key.equals(preference)) return m;
+            }
+        }
+        RearModule bestOptical = null;
+        for (RearModule m : teleModules) {
+            if (m.focalLengthMm > 0f && (bestOptical == null || m.zoomRatio > bestOptical.zoomRatio)) {
+                bestOptical = m;
+            }
+        }
+        return bestOptical != null ? bestOptical : teleModules.get(0);
     }
 }

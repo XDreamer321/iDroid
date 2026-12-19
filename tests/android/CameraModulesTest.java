@@ -407,10 +407,22 @@ public final class CameraModulesTest {
 
         CameraModules.RearModule logicalTele = CameraModules.logicalTelephotoModule(list);
         assertTrue(logicalTele != null, "SM-S948B logicalTelephotoModule found");
-        assertEquals("zoom:3", logicalTele.key, "logical tele key zoom:3");
-        assertNear(3.0f, logicalTele.zoomRatio, "logical tele zoomRatio 3.0");
-        assertNear(7.0f, logicalTele.focalLengthMm, "logical tele focal 7.0");
+        assertEquals("zoom:5", logicalTele.key, "logical tele defaults to zoom:5");
+        assertNear(5.0f, logicalTele.zoomRatio, "logical tele zoomRatio 5.0");
+        assertNear(18.6f, logicalTele.focalLengthMm, "logical tele focal 18.6");
         assertEquals("0", logicalTele.cameraId, "logical tele cameraId 0");
+
+        CameraModules.RearModule logicalTele3 = CameraModules.logicalTelephotoModule(list, "zoom:3");
+        assertTrue(logicalTele3 != null, "SM-S948B logicalTelephotoModule(zoom:3) found");
+        assertEquals("zoom:3", logicalTele3.key, "logical tele pref zoom:3");
+        assertNear(3.0f, logicalTele3.zoomRatio, "logical tele zoomRatio 3.0");
+        assertNear(7.0f, logicalTele3.focalLengthMm, "logical tele focal 7.0");
+
+        CameraModules.RearModule logicalTele5 = CameraModules.logicalTelephotoModule(list, "zoom:5");
+        assertTrue(logicalTele5 != null, "SM-S948B logicalTelephotoModule(zoom:5) found");
+        assertEquals("zoom:5", logicalTele5.key, "logical tele pref zoom:5");
+        assertNear(5.0f, logicalTele5.zoomRatio, "logical tele zoomRatio 5.0");
+        assertNear(18.6f, logicalTele5.focalLengthMm, "logical tele focal 18.6");
     }
 
     private static void testLogicalTelephotoModuleCases() {
