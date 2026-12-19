@@ -38,6 +38,7 @@ import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -139,13 +140,18 @@ final class CameraLink implements Closeable {
     private int openCopyRotation;
     private Integer openCameraRotation;
     private boolean openHasZoomRange;
+    private boolean openSupportsOis;
+    private float openMinZoom = 1.0f, openMaxZoom = 1.0f;
+    private List<CameraLensOverlay.Stop> openLensStops;
     private boolean openUnsharpened;
     private OutputStream activeOut;
+    private final CameraLensOverlay lensOverlay;
     private boolean inventoryLogged; // Camera handler only
     private String lastLoggedSelection; // Camera handler only
 
     CameraLink(Activity activity) throws IOException {
         this.activity = activity;
+        this.lensOverlay = new CameraLensOverlay(activity, this::setLiveZoom);
         path = new File(Kernel.home(activity), "camera.sock");  // beside the root: where ikernel looks
         path.delete();
         bound = new LocalSocket(LocalSocket.SOCKET_STREAM);
@@ -387,10 +393,12 @@ final class CameraLink implements Closeable {
         String selectedId = null;
         try {
             Source picked = null;
+            List<CameraModules.BackCameraInfo> inspectedBack = null;
             if (client.front) {
                 picked = sources(activity, manager, Request.FRONT, client.sentCameraId).selected();
             } else {
                 InspectResult inspect = inspectBackCameras(activity, manager);
+                inspectedBack = inspect.backCameras;
                 if (!inventoryLogged) {
                     logInventoryIfChanged(inspect.allIds, inspect.backCameras, true);
                     inventoryLogged = true;
@@ -472,7 +480,17 @@ final class CameraLink implements Closeable {
             if (source != null) {
                 selectedId = source.id;
                 final boolean isPrimaryDefault = selectedPrimary;
+                final List<CameraLensOverlay.Stop> stops = client.front
+                        ? Collections.emptyList()
+                        : buildLensStops(inspectedBack, source.id);
                 CameraCharacteristics info = source.info;
+                final boolean infoOis = supportsOis(manager, info);
+                final Range<Float> zoomRange = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                        ? info.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                        : null;
+                final boolean infoHasZoomRange = hasZoomRange(info);
+                final float infoMinZoom = infoHasZoomRange && zoomRange != null ? zoomRange.getLower() : 1.0f;
+                final float infoMaxZoom = infoHasZoomRange && zoomRange != null ? zoomRange.getUpper() : 1.0f;
                 Integer mount = info.get(CameraCharacteristics.SENSOR_ORIENTATION);
                 int degrees = mount == null ? 0 : (mount + 270) % 360;
                 Integer rotation = scalerRotation(info, degrees);
@@ -509,6 +527,10 @@ final class CameraLink implements Closeable {
                         }
                         lost = false;
                         zoomRatio = source.zoom;
+                        openLensStops = stops;
+                        openSupportsOis = infoOis;
+                        openMinZoom = infoMinZoom;
+                        openMaxZoom = infoMaxZoom;
                         client.unsharpened = (fps > 30) && openUnsharpened;
                         activeClient = client;
                         activeOut = out;
@@ -516,6 +538,11 @@ final class CameraLink implements Closeable {
                                 request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface(), fps),
                                 captureResultCallback(client, fps), handler);
                         TorchLink.cameraStreaming(camera.getId(), torch);
+                        if (!stops.isEmpty() && !client.front) {
+                            lensOverlay.show(stops, zoomRatio != null ? zoomRatio : 1.0f);
+                        } else {
+                            lensOverlay.hide();
+                        }
                         Log.i(TAG, "Camera2 reuse " + camera.getId() + " preview " + preview.getWidth() + "x"
                                 + preview.getHeight() + " still " + still.getWidth() + "x" + still.getHeight()
                                 + " zoom " + (zoomRatio == null ? "default" : CameraModules.formatFloat(zoomRatio))
@@ -532,7 +559,6 @@ final class CameraLink implements Closeable {
                 lost = false;
                 activeClient = client;
                 final int reopen = generation;
-                final boolean infoHasZoomRange = hasZoomRange(info);
                 try {
                     manager.openCamera(source.id, new CameraDevice.StateCallback() {
                         @Override public void onOpened(CameraDevice device) {
@@ -546,6 +572,10 @@ final class CameraLink implements Closeable {
                             openCameraRotation = rotation;
                             openCopyRotation = softwareRotation;
                             openHasZoomRange = infoHasZoomRange;
+                            openSupportsOis = infoOis;
+                            openMinZoom = infoMinZoom;
+                            openMaxZoom = infoMaxZoom;
+                            openLensStops = stops;
                             openUnsharpened = false;
                             cameraRotation = rotation;
                             zoomRatio = source.zoom;
@@ -1457,6 +1487,75 @@ final class CameraLink implements Closeable {
                 && range.getLower() > 0f && range.getUpper() >= range.getLower();
     }
 
+    private static boolean arrayContains(int[] values, int target) {
+        if (values == null) return false;
+        for (int v : values) {
+            if (v == target) return true;
+        }
+        return false;
+    }
+
+    private static boolean supportsOis(CameraManager manager, CameraCharacteristics info) {
+        if (info == null) return false;
+        if (arrayContains(info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION),
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
+            return true;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            for (String pid : info.getPhysicalCameraIds()) {
+                try {
+                    CameraCharacteristics pInfo = manager.getCameraCharacteristics(pid);
+                    if (arrayContains(pInfo.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION),
+                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
+                        return true;
+                    }
+                } catch (CameraAccessException | IllegalArgumentException | SecurityException ignored) {
+                }
+            }
+        }
+        return false;
+    }
+
+    private static List<CameraLensOverlay.Stop> buildLensStops(
+            List<CameraModules.BackCameraInfo> backCameras, String cameraId) {
+        if (backCameras == null || cameraId == null) return Collections.emptyList();
+        CameraModules.BackCameraInfo primary = CameraModules.primaryBack(backCameras);
+        if (primary == null || !cameraId.equals(primary.id)) return Collections.emptyList();
+        List<CameraModules.RearModule> raw = CameraModules.liveZoomStops(backCameras);
+        if (raw.size() < 2) return Collections.emptyList();
+        List<CameraLensOverlay.Stop> out = new ArrayList<>(raw.size());
+        for (CameraModules.RearModule m : raw) {
+            if (m.zoomRatio == null) continue;
+            float z = m.zoomRatio;
+            String zoomLabel = CameraModules.formatFloat(z) + "×";
+            String mmLabel = m.equiv35mm > 0 ? (m.equiv35mm + "mm") : "";
+            out.add(new CameraLensOverlay.Stop(z, zoomLabel, mmLabel));
+        }
+        return out;
+    }
+
+    private void setLiveZoom(float targetZoom) {
+        handler.post(() -> {
+            if (camera == null || session == null || reader == null || activeClient == null
+                    || current != activeClient || activeClient.front || !openHasZoomRange
+                    || paused || closed) {
+                return;
+            }
+            float clamped = Math.max(openMinZoom, Math.min(openMaxZoom, targetZoom));
+            zoomRatio = Math.abs(clamped - 1.0f) < 0.01f ? null : clamped;
+            try {
+                session.setRepeatingRequest(
+                        request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface(), openFps),
+                        captureResultCallback(activeClient, openFps), handler);
+                lensOverlay.updateActive(clamped);
+                Log.i(TAG, "Camera2 live zoom: id=" + openCameraId
+                        + " zoom=" + CameraModules.formatFloat(clamped));
+            } catch (CameraAccessException | IllegalStateException e) {
+                Log.w(TAG, "Cannot apply live zoom " + clamped, e);
+            }
+        });
+    }
+
     private CaptureRequest request(int template, Surface target, int fps) throws CameraAccessException {
         CaptureRequest.Builder builder = camera.createCaptureRequest(template);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cameraRotation != null)
@@ -1464,6 +1563,12 @@ final class CameraLink implements Closeable {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             if (zoomRatio != null) builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio);
             else if (openHasZoomRange) builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, 1.0f);
+        }
+        if (openSupportsOis) {
+            builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON);
+            builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
         }
         if (fps > 30) builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, new Range<>(fps, fps));
         // Above 30 fps the HAL sharpens a single frame's noise into bright rims (at 30 fps it
@@ -1497,9 +1602,13 @@ final class CameraLink implements Closeable {
                 Float actualZoom = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
                         ? result.get(CaptureResult.CONTROL_ZOOM_RATIO)
                         : null;
+                Integer ois = result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE);
+                Integer vstab = result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE);
                 Log.i(TAG, "Camera2 active: id=" + (openCameraId != null ? openCameraId : "?")
                         + " physicalId=" + (activePhys != null ? activePhys : "n/a")
-                        + " zoomRatio=" + (actualZoom != null ? CameraModules.formatFloat(actualZoom) : "n/a"));
+                        + " zoomRatio=" + (actualZoom != null ? CameraModules.formatFloat(actualZoom) : "n/a")
+                        + " ois=" + (ois != null ? ois : "n/a")
+                        + " vstab=" + (vstab != null ? vstab : "n/a"));
             }
         };
     }
@@ -1575,6 +1684,11 @@ final class CameraLink implements Closeable {
                     openUnsharpened = false;
                     configured.setRepeatingRequest(preview, captureResultCallback(client, fps), handler);
                     TorchLink.cameraStreaming(camera.getId(), torch);
+                    if (openLensStops != null && !openLensStops.isEmpty() && !client.front) {
+                        lensOverlay.show(openLensStops, zoomRatio != null ? zoomRatio : 1.0f);
+                    } else {
+                        lensOverlay.hide();
+                    }
                 } catch (CameraAccessException | IllegalStateException e) { lose(); }
                 catch (IOException e) { disconnect(client.socket); }
             }
@@ -1784,7 +1898,12 @@ final class CameraLink implements Closeable {
         openCopyRotation = 0;
         openCameraRotation = null;
         openHasZoomRange = false;
+        openSupportsOis = false;
+        openMinZoom = 1.0f;
+        openMaxZoom = 1.0f;
+        openLensStops = null;
         openUnsharpened = false;
+        lensOverlay.hide();
         torchOn = false;
         TorchLink.cameraClosed(torch);
         if (session != null) { session.close(); session = null; }
@@ -1846,6 +1965,7 @@ final class CameraLink implements Closeable {
         CameraManager manager = activity.getSystemService(CameraManager.class);
         if (manager != null) manager.unregisterAvailabilityCallback(availability);
         releaseNow();
+        lensOverlay.detach();
         thread.quitSafely();
         socketThread.quitSafely();
     }

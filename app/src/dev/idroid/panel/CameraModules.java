@@ -117,6 +117,7 @@ final class CameraModules {
         final float focalLengthMm;
         final float approxZoom;
         final boolean viaZoomRatio;
+        final int equiv35mm;
 
         RearModule(
                 String key,
@@ -126,6 +127,18 @@ final class CameraModules {
                 float focalLengthMm,
                 float approxZoom,
                 boolean viaZoomRatio) {
+            this(key, kind, cameraId, zoomRatio, focalLengthMm, approxZoom, viaZoomRatio, 0);
+        }
+
+        RearModule(
+                String key,
+                ModuleKind kind,
+                String cameraId,
+                Float zoomRatio,
+                float focalLengthMm,
+                float approxZoom,
+                boolean viaZoomRatio,
+                int equiv35mm) {
             this.key = key;
             this.kind = kind;
             this.cameraId = cameraId;
@@ -133,6 +146,7 @@ final class CameraModules {
             this.focalLengthMm = focalLengthMm;
             this.approxZoom = approxZoom;
             this.viaZoomRatio = viaZoomRatio;
+            this.equiv35mm = equiv35mm;
         }
     }
 
@@ -337,6 +351,11 @@ final class CameraModules {
         BackCameraInfo primary = primaryBack(backCameras);
         if (primary == null) return Collections.emptyList();
 
+        PhysicalCameraInfo primaryMain = resolveMainPhysical(primary);
+        int mainEquiv = primaryMain != null
+                ? Math.round(primaryMain.equiv35mmFocalLength())
+                : Math.round(primary.equiv35mmFocalLength());
+
         List<RearModule> modules = new ArrayList<>();
         modules.add(new RearModule(
                 KEY_AUTO,
@@ -345,7 +364,8 @@ final class CameraModules {
                 null,
                 primary.primaryFocalLength(),
                 1.0f,
-                false));
+                false,
+                mainEquiv));
 
         List<RearModule> ultraWides = new ArrayList<>();
         List<RearModule> telephotos = new ArrayList<>();
@@ -354,15 +374,17 @@ final class CameraModules {
         boolean hasZoomUw = false;
         boolean hasZoomTele = false;
         if (primary.hasZoomRatioRange) {
-            PhysicalCameraInfo mainPhysical = resolveMainPhysical(primary);
+            PhysicalCameraInfo mainPhysical = primaryMain;
             if (primary.hasUltraWideZoom()) {
                 float uwFocal = 0f;
+                int uwEquiv = 0;
                 float bestRatio = 0.90f;
                 for (PhysicalCameraInfo p : primary.physicalInfos) {
                     float ratio = physicalRelativeRatio(primary, p, mainPhysical);
                     if (ratio > 0f && ratio < bestRatio) {
                         bestRatio = ratio;
                         uwFocal = p.primaryFocalLength();
+                        uwEquiv = Math.round(p.equiv35mmFocalLength());
                     }
                 }
                 ultraWides.add(new RearModule(
@@ -372,12 +394,14 @@ final class CameraModules {
                         primary.minZoomRatio,
                         uwFocal,
                         primary.minZoomRatio,
-                        true));
+                        true,
+                        uwEquiv));
                 hasZoomUw = true;
             }
 
             List<Float> teleRatios = new ArrayList<>();
             List<Float> teleFocals = new ArrayList<>();
+            List<Integer> teleEquivs = new ArrayList<>();
             for (PhysicalCameraInfo p : primary.physicalInfos) {
                 float ratio = physicalRelativeRatio(primary, p, mainPhysical);
                 if (ratio <= 1.25f) continue;
@@ -388,6 +412,7 @@ final class CameraModules {
                 if (clamped >= 1.5f && !containsCloseZoom(teleRatios, clamped)) {
                     teleRatios.add(clamped);
                     teleFocals.add(p.primaryFocalLength());
+                    teleEquivs.add(Math.round(p.equiv35mmFocalLength()));
                 }
             }
             if (teleRatios.isEmpty() && primary.maxZoomRatio >= 2.0f) {
@@ -397,6 +422,7 @@ final class CameraModules {
                         if (!containsCloseZoom(teleRatios, clamped)) {
                             teleRatios.add(clamped);
                             teleFocals.add(0f);
+                            teleEquivs.add(0);
                         }
                     }
                 }
@@ -410,7 +436,8 @@ final class CameraModules {
                         z,
                         teleFocals.get(i),
                         z,
-                        true));
+                        true,
+                        teleEquivs.get(i)));
             }
             hasZoomTele = !teleRatios.isEmpty();
         }
@@ -434,7 +461,8 @@ final class CameraModules {
                     null,
                     cam.primaryFocalLength(),
                     ratio,
-                    false);
+                    false,
+                    Math.round(cam.equiv35mmFocalLength()));
             if (kind == ModuleKind.ULTRA_WIDE) ultraWides.add(mod);
             else if (kind == ModuleKind.TELEPHOTO) telephotos.add(mod);
             else standalones.add(mod);
@@ -584,5 +612,28 @@ final class CameraModules {
             }
         }
         return bestOptical != null ? bestOptical : teleModules.get(0);
+    }
+
+    static List<RearModule> liveZoomStops(List<BackCameraInfo> backCameras) {
+        BackCameraInfo primary = primaryBack(backCameras);
+        if (primary == null || !primary.hasZoomRatioRange) return Collections.emptyList();
+        List<RearModule> stops = new ArrayList<>();
+        for (RearModule m : discoverRearModules(backCameras)) {
+            if (!primary.id.equals(m.cameraId)) continue;
+            if (m.kind == ModuleKind.AUTO) {
+                stops.add(new RearModule(m.key, m.kind, m.cameraId, 1.0f, m.focalLengthMm, 1.0f, true, m.equiv35mm));
+            } else if ((m.kind == ModuleKind.ULTRA_WIDE || m.kind == ModuleKind.TELEPHOTO)
+                    && m.viaZoomRatio && m.zoomRatio != null) {
+                stops.add(m);
+            }
+        }
+        if (stops.size() < 2) return Collections.emptyList();
+        Collections.sort(stops, new Comparator<RearModule>() {
+            @Override
+            public int compare(RearModule a, RearModule b) {
+                return Float.compare(a.approxZoom, b.approxZoom);
+            }
+        });
+        return stops;
     }
 }

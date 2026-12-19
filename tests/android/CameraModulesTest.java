@@ -423,6 +423,17 @@ public final class CameraModulesTest {
         assertEquals("zoom:5", logicalTele5.key, "logical tele pref zoom:5");
         assertNear(5.0f, logicalTele5.zoomRatio, "logical tele zoomRatio 5.0");
         assertNear(18.6f, logicalTele5.focalLengthMm, "logical tele focal 18.6");
+
+        List<CameraModules.RearModule> stops = CameraModules.liveZoomStops(list);
+        assertEquals(4, stops.size(), "liveZoomStops returns 0.6x, 1x, 3x, 5x");
+        assertNear(0.6f, stops.get(0).zoomRatio, "stop 0 is 0.6x");
+        assertEquals(13, stops.get(0).equiv35mm, "stop 0 is 13mm");
+        assertNear(1.0f, stops.get(1).zoomRatio, "stop 1 is 1x");
+        assertEquals(23, stops.get(1).equiv35mm, "stop 1 is 23mm");
+        assertNear(3.0f, stops.get(2).zoomRatio, "stop 2 is 3x");
+        assertEquals(66, stops.get(2).equiv35mm, "stop 2 is 66mm");
+        assertNear(5.0f, stops.get(3).zoomRatio, "stop 3 is 5x");
+        assertEquals(113, stops.get(3).equiv35mm, "stop 3 is 113mm");
     }
 
     private static void testLogicalTelephotoModuleCases() {
